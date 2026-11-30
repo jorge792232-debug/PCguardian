@@ -783,6 +783,92 @@ def apply_items(ids, undo, progress):
     return out
 
 
+
+# ───────────────────────── MEMORIA (RAM y archivo de paginación) ─────────────────────────
+def ps_try(cmd, timeout=90):
+    out = ps("$ErrorActionPreference='Stop'; try { " + cmd + " ; 'OK_PCG' } catch { 'ERR_PCG: ' + $_.Exception.Message }", timeout)
+    if "OK_PCG" not in out or "ERR_PCG" in out:
+        raise RuntimeError(out.replace("OK_PCG", "").strip()[:250] or "no se pudo aplicar (¿administrador?)")
+    return out.replace("OK_PCG", "").strip()
+
+
+def mem_report(progress):
+    R = []
+    vm, sw = psutil.virtual_memory(), psutil.swap_memory()
+    R.append(("H", f"RAM: {human(vm.used)} usados de {human(vm.total)} ({vm.percent:.0f}%) · "
+                   f"archivo de paginación en uso: {human(sw.used)} de {human(sw.total)}"))
+    progress("Leyendo módulos de memoria…")
+    mods = [l.strip() for l in ps("Get-CimInstance Win32_PhysicalMemory | ForEach-Object { '{0:N0} GB · {1} MHz · {2}' -f ($_.Capacity/1GB), $_.Speed, $_.Manufacturer }").splitlines() if l.strip()]
+    arr = ps("Get-CimInstance Win32_PhysicalMemoryArray | ForEach-Object { '{0}|{1:N0}' -f $_.MemoryDevices, ($_.MaxCapacity/1MB) }").splitlines()
+    for m in mods:
+        R.append(("INFO", f"Módulo instalado: {m}"))
+    try:
+        slots, maxgb = arr[0].strip().split("|")
+        R.append(("INFO", f"Según el firmware: {slots} ranura(s), máximo {maxgb} GB."))
+        if mods and int(slots) > len(mods):
+            R.append(("OK", "Parece haber una ranura libre: ampliar la RAM físicamente es la mejora que más se nota. "
+                            "Confirma el tipo (DDR4 SODIMM, etc.) antes de comprar."))
+        elif mods:
+            R.append(("MEDIA", "No se ven ranuras libres (la memoria puede ir soldada). Mira el manual del modelo antes de comprar RAM."))
+    except Exception:
+        pass
+    progress("Leyendo discos…")
+    for l in ps("Get-PhysicalDisk | ForEach-Object { '{0} · {1} · {2:N0} GB' -f $_.FriendlyName, $_.MediaType, ($_.Size/1GB) }").splitlines():
+        if l.strip():
+            R.append(("INFO", f"Disco: {l.strip()}"))
+    for p in psutil.disk_partitions():
+        try:
+            u = psutil.disk_usage(p.mountpoint)
+            R.append(("INFO", f"  {p.mountpoint}  libre {human(u.free)} de {human(u.total)}"))
+        except Exception:
+            pass
+    pf = [l.strip() for l in ps("Get-CimInstance Win32_PageFileUsage | ForEach-Object { '{0}  tamaño {1} MB · en uso {2} MB · pico {3} MB' -f $_.Name,$_.AllocatedBaseSize,$_.CurrentUsage,$_.PeakUsage }").splitlines() if l.strip()]
+    auto = ps("(Get-CimInstance Win32_ComputerSystem).AutomaticManagedPagefile").lower()
+    R.append(("H", "Archivo de paginación (memoria virtual en disco)"))
+    R.append(("INFO", "Gestión: " + ("automática (Windows decide)" if auto == "true" else "manual" if auto == "false" else "desconocida")))
+    for l in pf:
+        R.append(("INFO", l))
+    agg = {}
+    for p in psutil.process_iter(["name", "memory_info"]):
+        try:
+            mi = p.info.get("memory_info")
+            if mi:
+                agg[p.info.get("name") or "?"] = agg.get(p.info.get("name") or "?", 0) + mi.rss
+        except Exception:
+            pass
+    R.append(("H", "Programas que más RAM usan (sumando todos sus procesos)"))
+    for n, b in sorted(agg.items(), key=lambda x: -x[1])[:10]:
+        R.append(("INFO", f"  {n:<28} {human(b)}"))
+    edge = agg.get("msedge.exe", 0)
+    if edge > vm.total * 0.2:
+        R.append(("MEDIA", "Edge usa mucha RAM: cierra pestañas y activa 'Pestañas en suspensión' en Configuración > Sistema y rendimiento."))
+    if vm.total < 6 * 2**30 and vm.percent > 80:
+        R.append(("MEDIA", "Con menos de 6 GB, Windows 11 va justo. El archivo de paginación evita cierres por falta de memoria, "
+                           "pero es mucho más lento que RAM real; lo que de verdad acelera es ampliar la RAM."))
+    return R
+
+
+def set_pagefile(drive, ini, mx):
+    drive = drive.strip().upper().rstrip("\\")
+    if not re.fullmatch(r"[A-Z]:", drive):
+        raise ValueError("Unidad inválida")
+    ini, mx = int(ini), int(mx)
+    if ini < 1024 or mx < ini or mx > 65536:
+        raise ValueError("Tamaños inválidos: el inicial debe ser ≥ 1024 MB y el máximo ≥ inicial.")
+    free = psutil.disk_usage(drive + "\\").free / 1048576
+    if free < mx + 5120:
+        raise ValueError(f"Poco espacio libre en {drive} ({free / 1024:.0f} GB). Deja al menos 5 GB libres después del máximo.")
+    ps_try("Set-CimInstance -InputObject (Get-CimInstance Win32_ComputerSystem) -Property @{AutomaticManagedPagefile=$false}; "
+           "Get-CimInstance Win32_PageFileSetting | Remove-CimInstance; "
+           f"New-CimInstance -ClassName Win32_PageFileSetting -Property @{{Name='{drive}\\pagefile.sys'}} | Out-Null; "
+           f"Get-CimInstance Win32_PageFileSetting | Set-CimInstance -Property @{{InitialSize=[uint32]{ini}; MaximumSize=[uint32]{mx}}}")
+
+
+def pagefile_auto():
+    ps_try("Get-CimInstance Win32_PageFileSetting | Remove-CimInstance; "
+           "Set-CimInstance -InputObject (Get-CimInstance Win32_ComputerSystem) -Property @{AutomaticManagedPagefile=$true}")
+
+
 # ───────────────────────── INTERFAZ ─────────────────────────
 class App(tk.Tk):
     def __init__(self):
@@ -794,11 +880,11 @@ class App(tk.Tk):
         ttk.Label(self, textvariable=self.status, anchor="w", relief="sunken").pack(fill="x", side="bottom")
         nb = ttk.Notebook(self)
         nb.pack(fill="both", expand=True)
-        self.t_net, self.t_diag, self.t_boot, self.t_clean, self.t_dup, self.t_prot = (ttk.Frame(nb) for _ in range(6))
+        self.t_net, self.t_diag, self.t_boot, self.t_clean, self.t_dup, self.t_prot, self.t_mem = (ttk.Frame(nb) for _ in range(7))
         for t, n in ((self.t_net, "  Red  "), (self.t_diag, "  Diagnóstico  "), (self.t_boot, "  Arranque  "),
-                     (self.t_clean, "  Limpieza  "), (self.t_dup, "  Duplicados  "), (self.t_prot, "  Protección  ")):
+                     (self.t_clean, "  Limpieza  "), (self.t_dup, "  Duplicados  "), (self.t_prot, "  Protección  "), (self.t_mem, "  Memoria  ")):
             nb.add(t, text=n)
-        self.build_net(); self.build_diag(); self.build_boot(); self.build_clean(); self.build_dup(); self.build_prot()
+        self.build_net(); self.build_diag(); self.build_boot(); self.build_clean(); self.build_dup(); self.build_prot(); self.build_mem()
         self.after(100, self.poll)
 
     # ---- infraestructura ----
@@ -1044,6 +1130,66 @@ class App(tk.Tk):
                            self.say(self.rep_prot, "OK", f"Escaneo terminado. Amenazas registradas por Defender: {o or '0'}. "
                                     "Revísalas en Seguridad de Windows."), self.status.set("Listo")),
                 "Escaneando con Defender…")
+
+
+    # ---- Memoria ----
+    def build_mem(self):
+        f = self.t_mem
+        bar = ttk.Frame(f); bar.pack(fill="x", padx=8, pady=6)
+        ttk.Button(bar, text="Ver estado de memoria", command=self.do_mem).pack(side="left")
+        ttk.Button(bar, text="Aplicar archivo de paginación", command=self.do_pf).pack(side="left", padx=6)
+        ttk.Button(bar, text="Volver a automático", command=self.do_pf_auto).pack(side="left")
+        ttk.Label(f, text="El archivo de paginación es memoria virtual: usa espacio del disco cuando la RAM se llena. "
+                          "Evita cierres por falta de memoria, pero NO es tan rápido como RAM real. Requiere reiniciar el PC. "
+                          "Úsalo solo en un disco SSD.", wraplength=1050, justify="left").pack(anchor="w", padx=8)
+        row = ttk.Frame(f); row.pack(fill="x", padx=8, pady=6)
+        drives = []
+        for p in psutil.disk_partitions():
+            if "fixed" in p.opts.lower():
+                drives.append(p.mountpoint.rstrip("\\"))
+        drives = drives or ["C:"]
+        gb = int(-(-psutil.virtual_memory().total // 2**30))
+        self.v_drv = tk.StringVar(value="C:" if "C:" in drives else drives[0])
+        self.v_ini = tk.StringVar(value=str(gb * 1024))
+        self.v_max = tk.StringVar(value=str(gb * 2048))
+        ttk.Label(row, text="Unidad:").pack(side="left")
+        ttk.Combobox(row, textvariable=self.v_drv, values=drives, width=5, state="readonly").pack(side="left", padx=4)
+        ttk.Label(row, text="Tamaño inicial (MB):").pack(side="left", padx=(12, 0))
+        ttk.Entry(row, textvariable=self.v_ini, width=8).pack(side="left", padx=4)
+        ttk.Label(row, text="Máximo (MB):").pack(side="left", padx=(12, 0))
+        ttk.Entry(row, textvariable=self.v_max, width=8).pack(side="left", padx=4)
+        ttk.Label(row, text="(sugerido: 1x y 2x tu RAM)").pack(side="left", padx=8)
+        self.rep_mem = self.make_text(f, 20)
+        self.rep_mem.pack(fill="both", expand=True, padx=8, pady=8)
+
+    def do_mem(self):
+        self.rep_mem.delete("1.0", "end")
+        self.bg(lambda: mem_report(self.prog), self.mem_done, "Leyendo memoria…")
+
+    def mem_done(self, R):
+        for lvl, t in R:
+            self.say(self.rep_mem, lvl, t)
+        self.status.set("Listo")
+
+    def do_pf(self):
+        if not is_admin():
+            messagebox.showwarning("Administrador", "Ejecuta PC Guardian como administrador.")
+            return
+        d, i, m = self.v_drv.get(), self.v_ini.get(), self.v_max.get()
+        if not messagebox.askyesno("Confirmar", f"Archivo de paginación en {d}: {i} MB inicial, {m} MB máximo.\n"
+                                   "Tendrás que reiniciar el PC para que se aplique. ¿Continuar?"):
+            return
+        self.bg(lambda: set_pagefile(d, i, m),
+                lambda _: (messagebox.showinfo("Listo", "Cambio guardado. Reinicia el PC para aplicarlo."), self.status.set("Listo")),
+                "Aplicando…")
+
+    def do_pf_auto(self):
+        if not is_admin():
+            messagebox.showwarning("Administrador", "Ejecuta PC Guardian como administrador.")
+            return
+        self.bg(pagefile_auto,
+                lambda _: (messagebox.showinfo("Listo", "Vuelve a gestión automática. Reinicia el PC para aplicarlo."), self.status.set("Listo")),
+                "Restaurando…")
 
     # ---- Limpieza ----
     def build_clean(self):
