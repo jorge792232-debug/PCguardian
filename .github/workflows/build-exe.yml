@@ -12,8 +12,8 @@ jobs:
           python-version: "3.12"
       - run: pip install pyinstaller psutil send2trash
       - run: python -m py_compile pc_guardian.py
-      - run: pyinstaller --onefile --windowed --uac-admin --name PCGuardian pc_guardian.py
+      - run: pyinstaller --onedir --windowed --uac-admin --name PCGuardian pc_guardian.py
       - uses: actions/upload-artifact@v4
         with:
           name: PCGuardian-exe
-          path: dist/PCGuardian.exe
+          path: dist/PCGuardian
