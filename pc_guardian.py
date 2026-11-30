@@ -614,6 +614,175 @@ def trim_ram():
     return n
 
 
+
+# ───────────────────────── PROTECCIÓN (aplicar cambios) ─────────────────────────
+def ps(cmd, timeout=60):
+    return run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd], timeout).strip()
+
+
+def reg_get(hive, path, name):
+    if not winreg:
+        return None
+    try:
+        with winreg.OpenKey(hive, path, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as k:
+            return winreg.QueryValueEx(k, name)[0]
+    except OSError:
+        return None
+
+
+def reg_set(hive, path, name, val):
+    with winreg.CreateKeyEx(hive, path, 0, winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY) as k:
+        winreg.SetValueEx(k, name, 0, winreg.REG_DWORD, int(val))
+
+
+def reg_del(hive, path, name):
+    try:
+        with winreg.OpenKey(hive, path, 0, winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY) as k:
+            winreg.DeleteValue(k, name)
+    except OSError:
+        pass
+
+
+HKLM = winreg.HKEY_LOCAL_MACHINE if winreg else None
+HKCU = winreg.HKEY_CURRENT_USER if winreg else None
+K_TS = r"SYSTEM\CurrentControlSet\Control\Terminal Server"
+K_RA = r"SYSTEM\CurrentControlSet\Control\Remote Assistance"
+K_EXP = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer"
+K_DNS = r"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient"
+K_INET = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+SMB_RULE = "PCGuardian bloquear SMB entrante"
+GUEST = "Get-LocalUser | Where-Object {$_.SID.Value -like '*-501'}"
+
+
+def _bool(txt):
+    t = txt.strip().lower()
+    return True if t == "true" else False if t == "false" else None
+
+
+def _chk_fw():
+    off = ps("(Get-NetFirewallProfile | Where-Object {-not $_.Enabled}).Name")
+    if off == "" and ps("(Get-NetFirewallProfile).Count") == "":
+        return None, "No se pudo leer"
+    return (off == ""), ("Activo en todos los perfiles" if off == "" else "Desactivado en: " + off.replace("\n", ", "))
+
+
+def _chk_rt():
+    v = _bool(ps("(Get-MpPreference).DisableRealtimeMonitoring"))
+    return (None, "No disponible (¿otro antivirus?)") if v is None else (not v, "Activa" if not v else "DESACTIVADA")
+
+
+def _chk_pua():
+    v = ps("(Get-MpPreference).PUAProtection")
+    return (None, "No disponible") if v == "" else (v == "1", "Activa" if v == "1" else "Desactivada")
+
+
+def _chk_smb1():
+    v = _bool(ps("(Get-SmbServerConfiguration).EnableSMB1Protocol"))
+    return (None, "No disponible") if v is None else (not v, "Desactivado" if not v else "ACTIVADO (obsoleto e inseguro)")
+
+
+def _chk_regeq(hive, path, name, good, ok_txt, bad_txt):
+    def f():
+        v = reg_get(hive, path, name)
+        return (v == good), (ok_txt if v == good else bad_txt)
+    return f
+
+
+def _chk_proxy():
+    on = reg_get(HKCU, K_INET, "ProxyEnable") == 1
+    return (not on), ("Sin proxy" if not on else "Proxy activo: " + str(reg_get(HKCU, K_INET, "ProxyServer") or ""))
+
+
+def _chk_guest():
+    v = _bool(ps(GUEST + " | Select-Object -ExpandProperty Enabled"))
+    return (None, "No disponible") if v is None else (not v, "Desactivada" if not v else "ACTIVADA")
+
+
+def _chk_smbrule():
+    r = ps(f"(Get-NetFirewallRule -DisplayName '{SMB_RULE}' -ErrorAction SilentlyContinue).Enabled")
+    return (r != ""), ("Bloqueado desde la red" if r != "" else "Abierto a la red local")
+
+
+def _psok(cmd):
+    out = ps(cmd)
+    if re.search(r"(exception|error|no se puede|cannot|denied|acceso denegado)", out, re.I):
+        raise RuntimeError(out[:200])
+
+
+def _fix_smbrule():
+    _psok(f"New-NetFirewallRule -DisplayName '{SMB_RULE}' -Direction Inbound -Action Block "
+          f"-Protocol TCP -LocalPort 135,139,445 -Profile Any")
+
+
+# id, título, explicación, marcado por defecto, comprobar, arreglar, deshacer (None = no se ofrece)
+HARDEN = [
+    ("fw", "Firewall de Windows activo", "Bloquea conexiones entrantes no pedidas.", True, _chk_fw,
+     lambda: _psok("Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled True"), None),
+    ("rt", "Defender: protección en tiempo real", "Detecta virus mientras trabajas.", True, _chk_rt,
+     lambda: _psok("Set-MpPreference -DisableRealtimeMonitoring $false"), None),
+    ("pua", "Defender: bloquear programas no deseados", "Frena adware y programas basura.", True, _chk_pua,
+     lambda: _psok("Set-MpPreference -PUAProtection Enabled"),
+     lambda: _psok("Set-MpPreference -PUAProtection Disabled")),
+    ("smb1", "Desactivar SMBv1", "Protocolo viejo usado por gusanos como WannaCry.", True, _chk_smb1,
+     lambda: _psok("Set-SmbServerConfiguration -EnableSMB1Protocol $false -Force"), None),
+    ("rdp", "Escritorio Remoto (RDP) apagado", "Evita que alguien controle tu PC por red.", True,
+     _chk_regeq(HKLM, K_TS, "fDenyTSConnections", 1, "Apagado", "ENCENDIDO"),
+     lambda: reg_set(HKLM, K_TS, "fDenyTSConnections", 1),
+     lambda: reg_set(HKLM, K_TS, "fDenyTSConnections", 0)),
+    ("ra", "Asistencia remota apagada", "Impide pedidos de ayuda remota hacia tu PC.", True,
+     _chk_regeq(HKLM, K_RA, "fAllowToGetHelp", 0, "Apagada", "Permitida"),
+     lambda: reg_set(HKLM, K_RA, "fAllowToGetHelp", 0),
+     lambda: reg_set(HKLM, K_RA, "fAllowToGetHelp", 1)),
+    ("auto", "Desactivar AutoRun de USB/discos", "Evita que un USB infectado se ejecute solo.", True,
+     _chk_regeq(HKLM, K_EXP, "NoDriveTypeAutoRun", 255, "Desactivado", "Activo"),
+     lambda: reg_set(HKLM, K_EXP, "NoDriveTypeAutoRun", 255),
+     lambda: reg_del(HKLM, K_EXP, "NoDriveTypeAutoRun")),
+    ("llmnr", "Desactivar LLMNR", "Truco usado para suplantar nombres y robar claves en la red.", True,
+     _chk_regeq(HKLM, K_DNS, "EnableMulticast", 0, "Desactivado", "Activo"),
+     lambda: reg_set(HKLM, K_DNS, "EnableMulticast", 0),
+     lambda: reg_del(HKLM, K_DNS, "EnableMulticast")),
+    ("guest", "Cuenta Invitado desactivada", "Una cuenta menos que alguien pueda usar.", True, _chk_guest,
+     lambda: _psok(GUEST + " | Disable-LocalUser"),
+     lambda: _psok(GUEST + " | Enable-LocalUser")),
+    ("proxy", "Quitar proxy del usuario", "Un proxy ajeno puede espiar tu tráfico (solo si no lo pusiste tú).", False, _chk_proxy,
+     lambda: reg_set(HKCU, K_INET, "ProxyEnable", 0),
+     lambda: reg_set(HKCU, K_INET, "ProxyEnable", 1)),
+    ("smbblock", "Bloquear compartir archivos (puertos 135/139/445)", "Cierra los puertos que viste en el escaneo. "
+     "Desmárcalo si compartes carpetas o impresora con otros equipos.", False, _chk_smbrule, _fix_smbrule,
+     lambda: _psok(f"Remove-NetFirewallRule -DisplayName '{SMB_RULE}'")),
+]
+
+
+def check_all(progress):
+    res = []
+    for hid, title, why, default, chk, fix, undo in HARDEN:
+        progress(f"Comprobando: {title}…")
+        try:
+            ok, txt = chk()
+        except Exception as e:
+            ok, txt = None, f"Error: {e}"
+        res.append((hid, ok, txt))
+    return res
+
+
+def apply_items(ids, undo, progress):
+    out = []
+    by = {h[0]: h for h in HARDEN}
+    for hid in ids:
+        h = by[hid]
+        fn = h[6] if undo else h[5]
+        if fn is None:
+            out.append((hid, False, "no se ofrece deshacer"))
+            continue
+        progress(("Deshaciendo: " if undo else "Aplicando: ") + h[1])
+        try:
+            fn()
+            out.append((hid, True, "listo"))
+        except Exception as e:
+            out.append((hid, False, str(e) or "falló (¿administrador?)"))
+    return out
+
+
 # ───────────────────────── INTERFAZ ─────────────────────────
 class App(tk.Tk):
     def __init__(self):
@@ -625,11 +794,11 @@ class App(tk.Tk):
         ttk.Label(self, textvariable=self.status, anchor="w", relief="sunken").pack(fill="x", side="bottom")
         nb = ttk.Notebook(self)
         nb.pack(fill="both", expand=True)
-        self.t_net, self.t_diag, self.t_boot, self.t_clean, self.t_dup = (ttk.Frame(nb) for _ in range(5))
+        self.t_net, self.t_diag, self.t_boot, self.t_clean, self.t_dup, self.t_prot = (ttk.Frame(nb) for _ in range(6))
         for t, n in ((self.t_net, "  Red  "), (self.t_diag, "  Diagnóstico  "), (self.t_boot, "  Arranque  "),
-                     (self.t_clean, "  Limpieza  "), (self.t_dup, "  Duplicados  ")):
+                     (self.t_clean, "  Limpieza  "), (self.t_dup, "  Duplicados  "), (self.t_prot, "  Protección  ")):
             nb.add(t, text=n)
-        self.build_net(); self.build_diag(); self.build_boot(); self.build_clean(); self.build_dup()
+        self.build_net(); self.build_diag(); self.build_boot(); self.build_clean(); self.build_dup(); self.build_prot()
         self.after(100, self.poll)
 
     # ---- infraestructura ----
@@ -789,6 +958,92 @@ class App(tk.Tk):
         self.load_boot()
         if errs:
             messagebox.showwarning("Permisos", f"{errs} entrada(s) requieren ejecutar como administrador.")
+
+
+    # ---- Protección ----
+    def build_prot(self):
+        f = self.t_prot
+        bar = ttk.Frame(f); bar.pack(fill="x", padx=8, pady=6)
+        ttk.Button(bar, text="Revisar estado", command=self.do_prot_check).pack(side="left")
+        ttk.Button(bar, text="Aplicar protección seleccionada", command=self.do_prot_apply).pack(side="left", padx=6)
+        ttk.Button(bar, text="Deshacer seleccionada", command=self.do_prot_undo).pack(side="left")
+        ttk.Button(bar, text="Actualizar Defender", command=self.do_mp_update).pack(side="right")
+        ttk.Button(bar, text="Escaneo rápido de virus", command=self.do_mp_scan).pack(side="right", padx=6)
+        ttk.Label(f, text="Haz clic en una fila para marcar ☑/☐. Se aplican solo las marcadas. "
+                          "Esto protege ESTE PC; Telnet/FTP del router se cambian en el router.",
+                  wraplength=1050, justify="left").pack(anchor="w", padx=8)
+        cols = [("st", "Estado actual", 260), ("why", "Para qué sirve", 520)]
+        self.tr_prot = ttk.Treeview(f, columns=[c[0] for c in cols], height=13)
+        self.tr_prot.heading("#0", text="Protección"); self.tr_prot.column("#0", width=330)
+        for c, t, w in cols:
+            self.tr_prot.heading(c, text=t); self.tr_prot.column(c, width=w)
+        self.tr_prot.pack(fill="x", padx=8)
+        self.tr_prot.bind("<Button-1>", lambda ev: self.toggle(self.tr_prot, ev))
+        for h in HARDEN:
+            self.tr_prot.insert("", "end", iid=h[0], text=("☑ " if h[3] else "☐ ") + h[1], values=("—", h[2]))
+        self.rep_prot = self.make_text(f, 10)
+        self.rep_prot.pack(fill="both", expand=True, padx=8, pady=8)
+
+    def prot_selected(self):
+        return [i for i in self.tr_prot.get_children() if self.tr_prot.item(i, "text").startswith("☑")]
+
+    def do_prot_check(self):
+        self.bg(lambda: check_all(self.prog), self.prot_checked, "Revisando protecciones…")
+
+    def prot_checked(self, res):
+        self.rep_prot.delete("1.0", "end")
+        bad = 0
+        for hid, ok, txt in res:
+            self.tr_prot.set(hid, "st", ("✔ " if ok else "✖ " if ok is False else "? ") + txt)
+            t = self.tr_prot.item(hid, "text")
+            if ok is False:
+                bad += 1
+                self.tr_prot.item(hid, text="☑" + t[1:] if hid not in ("proxy", "smbblock") else t)
+            elif ok:
+                self.tr_prot.item(hid, text="☐" + t[1:])
+        self.say(self.rep_prot, "H", f"{bad} punto(s) por mejorar. Revisa las filas marcadas y pulsa Aplicar.")
+        self.status.set("Revisión terminada")
+
+    def do_prot_apply(self):
+        ids = self.prot_selected()
+        if not ids:
+            return
+        if not is_admin():
+            messagebox.showwarning("Administrador", "Ejecuta PC Guardian como administrador para aplicar cambios.")
+            return
+        if not messagebox.askyesno("Confirmar", f"¿Aplicar {len(ids)} cambio(s) de protección?\nLa mayoría se pueden deshacer desde aquí."):
+            return
+        self.bg(lambda: apply_items(ids, False, self.prog), lambda r: self.prot_done(r, "Aplicado"), "Aplicando…")
+
+    def do_prot_undo(self):
+        ids = self.prot_selected()
+        if not ids:
+            return
+        if not is_admin():
+            messagebox.showwarning("Administrador", "Ejecuta PC Guardian como administrador.")
+            return
+        self.bg(lambda: apply_items(ids, True, self.prog), lambda r: self.prot_done(r, "Deshecho"), "Deshaciendo…")
+
+    def prot_done(self, res, verb):
+        names = {h[0]: h[1] for h in HARDEN}
+        self.rep_prot.delete("1.0", "end")
+        for hid, ok, msg in res:
+            self.say(self.rep_prot, "OK" if ok else "MEDIA", f"{verb if ok else 'No se pudo'}: {names[hid]} — {msg}")
+        self.do_prot_check()
+
+    def do_mp_update(self):
+        self.bg(lambda: ps("Update-MpSignature", 300), lambda o: (self.rep_prot.delete("1.0", "end"),
+                self.say(self.rep_prot, "OK", "Firmas de Defender actualizadas." if not o else o[:300]),
+                self.status.set("Listo")), "Actualizando Defender…")
+
+    def do_mp_scan(self):
+        if not messagebox.askyesno("Escaneo rápido", "Puede tardar varios minutos. ¿Continuar?"):
+            return
+        self.bg(lambda: ps("Start-MpScan -ScanType QuickScan; (Get-MpThreatDetection | Measure-Object).Count", 3600),
+                lambda o: (self.rep_prot.delete("1.0", "end"),
+                           self.say(self.rep_prot, "OK", f"Escaneo terminado. Amenazas registradas por Defender: {o or '0'}. "
+                                    "Revísalas en Seguridad de Windows."), self.status.set("Listo")),
+                "Escaneando con Defender…")
 
     # ---- Limpieza ----
     def build_clean(self):
