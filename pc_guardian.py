@@ -4,7 +4,7 @@ PC Guardian — vigilancia de red local, diagnóstico, arranque y limpieza (Wind
 Todo es local: no envía datos a ningún servidor. Solo escanea TU red privada.
 """
 import os, re, json, time, glob, socket, hashlib, platform, ipaddress, subprocess
-import threading, queue, tempfile, ctypes
+import threading, queue, tempfile, ctypes, shutil, webbrowser
 from concurrent.futures import ThreadPoolExecutor
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
@@ -614,6 +614,438 @@ def trim_ram():
     return n
 
 
+# ───────────────────────── VIDEO / GPU ─────────────────────────
+HIGH_PLAN = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"
+GPU_PREF_KEY = r"Software\Microsoft\DirectX\UserGpuPreferences"
+AUTO_FIXES = ("gpu_pref", "plan", "enable_nv")
+GUID_RE = r"([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})"
+NV_DOWNLOAD = "https://www.nvidia.com/Download/index.aspx"
+DX_DOWNLOAD = "https://www.microsoft.com/download/details.aspx?id=8109"
+
+
+def num(x):
+    try:
+        return float(str(x).strip())
+    except Exception:
+        return None
+
+
+def ps_json(script, timeout=30):
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                            script + " | ConvertTo-Json -Compress -Depth 3"],
+                           capture_output=True, text=True, errors="replace", timeout=timeout, creationflags=NOWIN)
+        out = (r.stdout or "").strip()
+        data = json.loads(out) if out else []
+    except Exception:
+        return []
+    if isinstance(data, dict):
+        return [data]
+    return data if isinstance(data, list) else []
+
+
+def video_controllers():
+    return ps_json("Get-CimInstance Win32_VideoController | Select-Object Name,AdapterCompatibility,AdapterRAM,"
+                   "DriverVersion,@{n='DriverDate';e={if($_.DriverDate){$_.DriverDate.ToString('yyyy-MM-dd')}}},"
+                   "Status,ConfigManagerErrorCode,PNPDeviceID")
+
+
+def nvidia_pnp():
+    rows = ps_json("Get-CimInstance Win32_PnPEntity | Where-Object { $_.PNPDeviceID -like 'PCI\\VEN_10DE*' } | "
+                   "Select-Object Name,PNPClass,PNPDeviceID,ConfigManagerErrorCode,Status")
+    out = []
+    for r in rows:
+        nm = (r.get("Name") or "").lower()
+        if r.get("PNPClass") == "Display" or (any(k in nm for k in ("vga", "nvidia", "geforce", "video", "vídeo")) and "audio" not in nm):
+            out.append(r)
+    return out
+
+
+def nv_version(drv):
+    """27.21.14.6109 (Windows) → 461.09 (número que muestra NVIDIA)."""
+    try:
+        p = drv.split(".")
+        s = p[2][-1] + p[3]
+        return f"{s[:3]}.{s[3:]}"
+    except Exception:
+        return drv
+
+
+def find_smi():
+    p = shutil.which("nvidia-smi")
+    if p:
+        return p
+    for c in (r"C:\Windows\System32\nvidia-smi.exe", r"C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe"):
+        if os.path.exists(c):
+            return c
+    return None
+
+
+def smi_query():
+    smi = find_smi()
+    if not smi:
+        return None
+    sets = ["name,driver_version,memory.total,memory.used,utilization.gpu,temperature.gpu,pstate,clocks.gr,clocks.max.gr",
+            "name,driver_version,memory.total,memory.used,utilization.gpu,temperature.gpu,pstate",
+            "name,memory.total,memory.used,utilization.gpu"]
+    for fields in sets:
+        out = run([smi, f"--query-gpu={fields}", "--format=csv,noheader,nounits"], 10).strip()
+        low = out.lower()
+        if out and not any(w in low for w in ("invalid", "error", "failed", "not recognized")):
+            vals = [v.strip() for v in out.splitlines()[0].split(",")]
+            return dict(zip(fields.split(","), vals))
+    return None
+
+
+def gpu_engine_usage():
+    """{pid: {luid: % uso}} usando los contadores de Windows (independiente del idioma)."""
+    rows = ps_json("Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine | "
+                   "Where-Object { $_.UtilizationPercentage -gt 0 } | Select-Object Name,UtilizationPercentage")
+    res = {}
+    for r in rows:
+        m = re.search(r"pid_(\d+)_luid_0x([0-9a-fA-F]+)_0x([0-9a-fA-F]+)", r.get("Name") or "")
+        if not m:
+            continue
+        pid = int(m.group(1))
+        luid = (int(m.group(2), 16) << 32) | int(m.group(3), 16)
+        d = res.setdefault(pid, {})
+        d[luid] = d.get(luid, 0) + float(r.get("UtilizationPercentage") or 0)
+    return res
+
+
+def dx_adapters():
+    """{luid: descripción} desde el registro de DirectX (si Windows lo guarda)."""
+    m = {}
+    if not winreg:
+        return m
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\DirectX") as k:
+            i = 0
+            while True:
+                try:
+                    sub = winreg.EnumKey(k, i)
+                except OSError:
+                    break
+                i += 1
+                try:
+                    with winreg.OpenKey(k, sub) as s:
+                        desc = winreg.QueryValueEx(s, "Description")[0]
+                        luid = winreg.QueryValueEx(s, "AdapterLuid")[0]
+                        m[int(luid)] = str(desc)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return m
+
+
+def power_info():
+    out = run(["powercfg", "/getactivescheme"])
+    m = re.search(GUID_RE + r"\s*(?:\((.*?)\))?", out)
+    return (m.group(1).lower(), m.group(2) or "") if m else (None, "")
+
+
+def set_perf_plan():
+    run(["powercfg", "/setactive", HIGH_PLAN])
+    if power_info()[0] != HIGH_PLAN:
+        m = re.search(GUID_RE, run(["powercfg", "/duplicatescheme", HIGH_PLAN]))
+        if m:
+            run(["powercfg", "/setactive", m.group(1)])
+    # «Gráficos conmutables» al máximo rendimiento (solo con cargador). Si el equipo no lo soporta, se ignora.
+    run(["powercfg", "/setacvalueindex", "SCHEME_CURRENT", "e276e160-7cb0-43c6-b20b-73f5dce39954",
+         "a1662ab2-9d34-4e53-ba8b-2639b9e20857", "3"])
+    run(["powercfg", "/setactive", "SCHEME_CURRENT"])
+    return "Plan de energía activo: " + (power_info()[1] or "?")
+
+
+def set_gpu_pref(exe, high=True):
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, GPU_PREF_KEY) as k:
+        winreg.SetValueEx(k, os.path.normpath(exe), 0, winreg.REG_SZ, "GpuPreference=2;" if high else "GpuPreference=0;")
+
+
+def get_gpu_pref(exe):
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, GPU_PREF_KEY) as k:
+            return winreg.QueryValueEx(k, os.path.normpath(exe))[0]
+    except OSError:
+        return None
+
+
+def del_gpu_pref(exe):
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, GPU_PREF_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            winreg.DeleteValue(k, os.path.normpath(exe))
+        return True
+    except OSError:
+        return False
+
+
+def game_exes(folder):
+    out = []
+    try:
+        for f in os.listdir(folder):
+            if f.lower().endswith(".exe") and not f.lower().startswith(("unins", "uninst")):
+                out.append(os.path.normpath(os.path.join(folder, f)))
+    except OSError:
+        pass
+    return out
+
+
+def find_proc(exe_name):
+    res = []
+    for p in psutil.process_iter(["name"]):
+        try:
+            if (p.info["name"] or "").lower() == exe_name.lower():
+                res.append(p)
+        except Exception:
+            pass
+    return res
+
+
+def find_pes():
+    found = []
+
+    def add(p):
+        p = os.path.normpath(p)
+        if os.path.isfile(p) and p.lower() not in [x.lower() for x in found]:
+            found.append(p)
+
+    roots = [pt.mountpoint for pt in psutil.disk_partitions(all=False) if "cdrom" not in pt.opts.lower()]
+    bases = [os.environ.get("ProgramFiles(x86)", ""), os.environ.get("ProgramFiles", "")] + roots
+    rels = [r"KONAMI\Pro Evolution Soccer 2013", r"Pro Evolution Soccer 2013", r"PES 2013", r"PES2013",
+            r"Games\Pro Evolution Soccer 2013", r"Juegos\Pro Evolution Soccer 2013"]
+    for b in bases:
+        if b:
+            for r in rels:
+                add(os.path.join(b, r, "pes2013.exe"))
+    if winreg:
+        for hive, sub in ((winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+                          (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall")):
+            try:
+                with winreg.OpenKey(hive, sub) as k:
+                    i = 0
+                    while True:
+                        try:
+                            n = winreg.EnumKey(k, i)
+                        except OSError:
+                            break
+                        i += 1
+                        try:
+                            with winreg.OpenKey(k, n) as s:
+                                dn = str(winreg.QueryValueEx(s, "DisplayName")[0]).lower()
+                                if "evolution soccer 2013" in dn or "pes 2013" in dn:
+                                    add(os.path.join(str(winreg.QueryValueEx(s, "InstallLocation")[0]), "pes2013.exe"))
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+    for p in find_proc("pes2013.exe"):
+        try:
+            add(p.exe())
+        except Exception:
+            pass
+    return found
+
+
+def live_check(pid, exe_name):
+    """Dice qué GPU usa el proceso ahora mismo: 'nvidia', 'intel' (otra GPU) o 'unknown'."""
+    notes, verdict = [], "unknown"
+    q = smi_query()
+    util = num(q.get("utilization.gpu")) if q else None
+    mem = num(q.get("memory.used")) if q else None
+    if q:
+        notes.append(f"NVIDIA ahora: uso {util if util is not None else '?'}% · VRAM usada {mem if mem is not None else '?'} MB · estado {q.get('pstate', '?')}")
+    smi = find_smi()
+    in_smi = None
+    if smi:
+        out = run([smi], 10)
+        if "Processes" in out:
+            sec = out.split("Processes")[-1]
+            if re.search(r"\bPID\b", sec):
+                in_smi = bool(re.search(rf"(?<!\d){pid}(?!\d)", sec)) or exe_name.lower() in sec.lower()
+    if in_smi:
+        return dict(verdict="nvidia", notes=notes + [f"{exe_name} aparece en la lista de procesos de la NVIDIA."])
+    eng = gpu_engine_usage().get(pid, {})
+    luids = dx_adapters()
+    if eng and luids:
+        nv = sum(v for l, v in eng.items() if "nvidia" in luids.get(l, "").lower())
+        other = sum(v for l, v in eng.items() if l in luids and "nvidia" not in luids[l].lower())
+        notes.append(f"Uso de GPU del juego → NVIDIA {nv:.0f}% · otra GPU {other:.0f}%")
+        if nv > 0:
+            return dict(verdict="nvidia", notes=notes)
+        if other > 0:
+            return dict(verdict="intel", notes=notes)
+    elif eng:
+        notes.append("El juego usa GPU según Windows, pero no se pudo saber a cuál pertenece cada adaptador.")
+    if util is not None:
+        if util >= 15:
+            notes.append("La NVIDIA muestra carga mientras el juego corre (indicio de que la usa).")
+            return dict(verdict="nvidia", notes=notes)
+        if util < 5 and (mem is None or mem < 250):
+            notes.append("La NVIDIA está casi en reposo mientras el juego corre (indicio de que NO la usa).")
+            return dict(verdict="intel", notes=notes)
+    return dict(verdict="unknown", notes=notes)
+
+
+def watch_game(exe_name, stop, progress):
+    t0 = time.time()
+    procs = []
+    while not stop.is_set() and time.time() - t0 < 600:
+        procs = find_proc(exe_name)
+        if procs:
+            break
+        progress(f"Esperando a que abras {exe_name}… ({int(time.time() - t0)} s)")
+        time.sleep(2)
+    else:
+        return None
+    for s in range(20, 0, -1):
+        if stop.is_set():
+            return None
+        progress(f"{exe_name} detectado. Midiendo en {s} s (deja que cargue el menú)…")
+        time.sleep(1)
+    pid = procs[0].pid
+    results = []
+    for i in range(3):
+        if stop.is_set():
+            return None
+        if not psutil.pid_exists(pid):
+            return dict(verdict="closed", notes=["El juego se cerró antes de terminar la medición."])
+        progress(f"Midiendo… ({i + 1}/3)")
+        results.append(live_check(pid, exe_name))
+        time.sleep(3)
+    verdicts = [r["verdict"] for r in results]
+    v = "nvidia" if "nvidia" in verdicts else ("intel" if "intel" in verdicts else "unknown")
+    return dict(verdict=v, notes=results[-1]["notes"])
+
+
+def gpu_diagnose(game_exe, progress):
+    out = []
+
+    def add(level, title, action="", fix=None, data=None):
+        out.append(dict(level=level, title=title, action=action, fix=fix, data=data))
+
+    progress("Leyendo adaptadores de video…")
+    ctrls, nvs, smi = video_controllers(), nvidia_pnp(), smi_query()
+    is_nv = lambda c: "nvidia" in ((c.get("Name") or "") + (c.get("AdapterCompatibility") or "")).lower()
+    has_nv = bool(nvs) or any(is_nv(c) for c in ctrls)
+    others = [c for c in ctrls if not is_nv(c)]
+    hybrid = has_nv and bool(others)
+    for c in ctrls:
+        ram, drv = c.get("AdapterRAM") or 0, c.get("DriverVersion") or "?"
+        drv_txt = f"{nv_version(drv)} (Windows {drv})" if is_nv(c) else drv
+        add("INFO", f"Adaptador: {c.get('Name')} · {human(ram) if ram else 'memoria compartida'} · driver {drv_txt} · {c.get('DriverDate') or '?'}")
+    if hybrid:
+        add("INFO", "Equipo con gráficos híbridos (integrada + NVIDIA): Windows decide cuál usa cada programa.")
+    if not has_nv:
+        add("ALTA", "No se detecta ninguna tarjeta NVIDIA.",
+            "Revisa la BIOS (gráficos discretos) y el Administrador de dispositivos; si nunca tuvo driver, instálalo.", "open_nv_driver")
+    for r in nvs:
+        code, nm = r.get("ConfigManagerErrorCode"), r.get("Name") or "NVIDIA"
+        if code == 22:
+            add("ALTA", f"{nm} está DESACTIVADA en el Administrador de dispositivos.", "Habilitarla (requiere administrador).", "enable_nv", r.get("PNPDeviceID"))
+        elif code not in (0, None):
+            add("ALTA", f"{nm} tiene un error de driver (código {code}).", "Reinstala el driver oficial de NVIDIA.", "open_nv_driver")
+        elif re.search(r"est[aá]ndar|standard|basic|microsoft", nm, re.I):
+            add("ALTA", f"La NVIDIA usa un driver genérico de Microsoft ({nm}).", "Instala el driver oficial de NVIDIA.", "open_nv_driver")
+    for c in ctrls:
+        if is_nv(c) and c.get("DriverDate"):
+            try:
+                years = (time.time() - time.mktime(time.strptime(c["DriverDate"], "%Y-%m-%d"))) / 31557600
+                if years > 4:
+                    add("MEDIA", f"Driver NVIDIA antiguo ({c['DriverDate']}).",
+                        "Mira en nvidia.com la última versión para tu modelo (las GPU viejas ya no reciben drivers nuevos).", "open_nv_driver")
+            except Exception:
+                pass
+    vram = num(smi.get("memory.total")) if smi else None
+    if vram is None:
+        vram = next(((c.get("AdapterRAM") or 0) / 1048576 for c in ctrls if is_nv(c) and c.get("AdapterRAM")), None)
+    if vram and vram >= 512:
+        add("OK", f"La NVIDIA tiene {vram:.0f} MB de memoria: sobra para PES 2013 (pide 512 MB).")
+    if smi:
+        t = num(smi.get("temperature.gpu"))
+        add("INFO", f"NVIDIA (nvidia-smi): temperatura {smi.get('temperature.gpu', '?')} °C · uso {smi.get('utilization.gpu', '?')}% · "
+                    f"VRAM {smi.get('memory.used', '?')}/{smi.get('memory.total', '?')} MB · estado {smi.get('pstate', '?')}")
+        if t is not None and t >= 85:
+            add("ALTA", f"La NVIDIA está muy caliente ({t:.0f} °C): puede bajar su velocidad.", "Limpia ventiladores/rejillas y usa una base ventilada.")
+        elif t is not None and t >= 80:
+            add("MEDIA", f"La NVIDIA está caliente ({t:.0f} °C).", "Revisa la ventilación del notebook.")
+    elif has_nv:
+        add("INFO", "No se encontró nvidia-smi: el driver NVIDIA puede estar incompleto. La verificación en vivo será limitada.")
+    try:
+        b = psutil.sensors_battery()
+        if b and not b.power_plugged:
+            add("MEDIA", "Estás con batería: Windows reduce el rendimiento gráfico.", "Conecta el cargador para jugar.")
+    except Exception:
+        pass
+    guid, pname = power_info()
+    if guid and guid != HIGH_PLAN:
+        add("MEDIA", f"Plan de energía actual: «{pname}». Para juegos conviene «Alto rendimiento».",
+            "Activar Alto rendimiento y gráficos conmutables al máximo (con cargador).", "plan")
+    elif guid:
+        add("OK", "Plan de energía: Alto rendimiento.")
+    sysdir = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "SysWOW64")
+    if not os.path.isdir(sysdir):
+        sysdir = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+    if IS_WIN and not os.path.exists(os.path.join(sysdir, "d3dx9_43.dll")):
+        add("MEDIA", "Falta el runtime de DirectX 9 (d3dx9_43.dll), que usa PES 2013.",
+            "Instala «DirectX End-User Runtime» de Microsoft.", "open_dx")
+    if game_exe and os.path.isfile(game_exe):
+        name = os.path.basename(game_exe)
+        pref = get_gpu_pref(game_exe)
+        if hybrid:
+            if pref and "GpuPreference=2" in pref:
+                add("OK", f"{name} tiene asignada la GPU de alto rendimiento (NVIDIA) en Windows.")
+            else:
+                add("ALTA", f"{name} no tiene asignada la NVIDIA: Windows suele mandar los juegos antiguos (DirectX 9) a la gráfica integrada.",
+                    "Asignar la GPU de alto rendimiento a todos los .exe del juego. Es probable que por eso solo veas calidad «media»: "
+                    "el juego ofrece las opciones según la gráfica que ve.", "gpu_pref")
+        procs = find_proc(name)
+        if procs:
+            progress("Midiendo qué GPU usa el juego…")
+            lc = live_check(procs[0].pid, name)
+            if lc["verdict"] == "nvidia":
+                add("OK", f"{name} está usando la NVIDIA ahora mismo.")
+            elif lc["verdict"] == "intel":
+                add("ALTA", f"{name} está usando la gráfica integrada, no la NVIDIA.", "Asignar la GPU NVIDIA al juego y reiniciarlo.", "gpu_pref")
+            else:
+                add("INFO", f"No se pudo confirmar qué GPU usa {name}. Usa «Vigilar juego» para medir con el juego abierto.")
+            for n in lc["notes"]:
+                add("INFO", n)
+        else:
+            add("INFO", f"{name} no está abierto. Para comprobar en vivo, pulsa «Vigilar juego» y abre el juego.")
+    else:
+        add("INFO", "No elegiste un juego: usa «Buscar PES 2013» o «Elegir .exe…» para revisar su asignación de GPU.")
+    if not any(f["level"] in ("ALTA", "MEDIA") for f in out):
+        add("OK", "No se detectaron problemas de video.")
+    return out
+
+
+def apply_fix(fix, data, game_exe):
+    if fix == "gpu_pref":
+        if not game_exe or not os.path.isfile(game_exe):
+            raise RuntimeError("Elige primero el .exe del juego.")
+        exes = game_exes(os.path.dirname(game_exe))
+        if os.path.normpath(game_exe) not in exes:
+            exes.append(os.path.normpath(game_exe))
+        for e in exes:
+            set_gpu_pref(e, True)
+        return "GPU de alto rendimiento asignada a: " + ", ".join(os.path.basename(e) for e in exes)
+    if fix == "plan":
+        return set_perf_plan()
+    if fix == "enable_nv":
+        iid = str(data or "").replace("'", "")
+        o = run(["powershell", "-NoProfile", "-Command", f"Enable-PnpDevice -InstanceId '{iid}' -Confirm:$false"], 40).strip()
+        return "Orden enviada para habilitar la NVIDIA. " + (o[:200] if o else "Si no aparece activa, reinicia el equipo.")
+    raise RuntimeError("Acción no automática.")
+
+
+def open_fix(fix):
+    if fix == "open_nv_driver":
+        webbrowser.open(NV_DOWNLOAD)
+    elif fix == "open_dx":
+        webbrowser.open(DX_DOWNLOAD)
+
+
 
 # ───────────────────────── PROTECCIÓN (aplicar cambios) ─────────────────────────
 def ps(cmd, timeout=60):
@@ -880,11 +1312,11 @@ class App(tk.Tk):
         ttk.Label(self, textvariable=self.status, anchor="w", relief="sunken").pack(fill="x", side="bottom")
         nb = ttk.Notebook(self)
         nb.pack(fill="both", expand=True)
-        self.t_net, self.t_diag, self.t_boot, self.t_clean, self.t_dup, self.t_prot, self.t_mem = (ttk.Frame(nb) for _ in range(7))
+        self.t_net, self.t_diag, self.t_boot, self.t_clean, self.t_dup, self.t_gpu, self.t_prot, self.t_mem = (ttk.Frame(nb) for _ in range(8))
         for t, n in ((self.t_net, "  Red  "), (self.t_diag, "  Diagnóstico  "), (self.t_boot, "  Arranque  "),
-                     (self.t_clean, "  Limpieza  "), (self.t_dup, "  Duplicados  "), (self.t_prot, "  Protección  "), (self.t_mem, "  Memoria  ")):
+                     (self.t_gpu, "  Video / GPU  "), (self.t_clean, "  Limpieza  "), (self.t_dup, "  Duplicados  "), (self.t_prot, "  Protección  "), (self.t_mem, "  Memoria  ")):
             nb.add(t, text=n)
-        self.build_net(); self.build_diag(); self.build_boot(); self.build_clean(); self.build_dup(); self.build_prot(); self.build_mem()
+        self.build_net(); self.build_diag(); self.build_boot(); self.build_clean(); self.build_dup(); self.build_gpu(); self.build_prot(); self.build_mem()
         self.after(100, self.poll)
 
     # ---- infraestructura ----
@@ -1315,6 +1747,151 @@ class App(tk.Tk):
                 pass
         self.status.set(f"{ok} archivo(s) enviados a la Papelera")
         self.do_dup()
+
+
+    # ---- Video / GPU ----
+    def build_gpu(self):
+        f = self.t_gpu
+        self.var_game = tk.StringVar()
+        self.gfix = {}
+        self.watch_stop = None
+        r1 = ttk.Frame(f); r1.pack(fill="x", padx=8, pady=(8, 2))
+        ttk.Label(r1, text="Juego / programa (.exe):").pack(side="left")
+        ttk.Entry(r1, textvariable=self.var_game, width=62).pack(side="left", padx=4)
+        ttk.Button(r1, text="Buscar PES 2013", command=self.gpu_find).pack(side="left", padx=2)
+        ttk.Button(r1, text="Elegir .exe…", command=self.gpu_pick).pack(side="left", padx=2)
+        r2 = ttk.Frame(f); r2.pack(fill="x", padx=8, pady=4)
+        for t, c in (("1) Diagnosticar video", self.gpu_diag), ("2) Corregir seleccionado", self.gpu_fix_selected),
+                     ("Corregir todo lo automático", self.gpu_fix_all), ("3) Vigilar juego", self.gpu_watch),
+                     ("Quitar asignación de GPU", self.gpu_unset)):
+            ttk.Button(r2, text=t, command=c).pack(side="left", padx=3)
+        cols = [("lvl", "Estado", 70), ("title", "Hallazgo", 470), ("action", "Acción recomendada", 440), ("auto", "Auto", 80)]
+        self.tr_gpu = ttk.Treeview(f, columns=[c[0] for c in cols], show="headings", height=11)
+        for c, t, w in cols:
+            self.tr_gpu.heading(c, text=t); self.tr_gpu.column(c, width=w)
+        for tag, color in (("ALTA", "#c62828"), ("MEDIA", "#e65100"), ("INFO", "#1565c0"), ("OK", "#2e7d32")):
+            self.tr_gpu.tag_configure(tag, foreground=color)
+        self.tr_gpu.pack(fill="both", expand=True, padx=8, pady=6)
+        self.tr_gpu.bind("<<TreeviewSelect>>", self.gpu_sel)
+        self.log_gpu = self.make_text(f, 9); self.log_gpu.pack(fill="x", padx=8, pady=(0, 8))
+        self.say(self.log_gpu, "H", "Pasos: 1) Buscar el juego · 2) Diagnosticar · 3) Corregir · 4) Vigilar juego y abrirlo para comprobar.")
+
+    def gpu_find(self):
+        def done(found):
+            if found:
+                self.var_game.set(found[0])
+                self.status.set(f"Encontrado: {found[0]}")
+            else:
+                messagebox.showinfo("No encontrado", "No encontré PES 2013 automáticamente. Usa «Elegir .exe…» y selecciona pes2013.exe.")
+        self.bg(find_pes, done, "Buscando PES 2013…")
+
+    def gpu_pick(self):
+        p = filedialog.askopenfilename(title="Elige el .exe del juego", filetypes=[("Programa", "*.exe")])
+        if p:
+            self.var_game.set(os.path.normpath(p))
+
+    def gpu_diag(self):
+        exe = self.var_game.get().strip()
+        self.bg(lambda: gpu_diagnose(exe, self.prog), self.gpu_diag_done, "Diagnosticando video…")
+
+    def gpu_diag_done(self, F):
+        self.tr_gpu.delete(*self.tr_gpu.get_children()); self.gfix = {}
+        order = {"ALTA": 0, "MEDIA": 1, "INFO": 2, "OK": 3}
+        for f in sorted(F, key=lambda x: order[x["level"]]):
+            auto = "Sí" if f["fix"] in AUTO_FIXES else ("Abre web" if f["fix"] else ("Manual" if f["action"] else ""))
+            iid = self.tr_gpu.insert("", "end", values=(f["level"], f["title"], f["action"], auto), tags=(f["level"],))
+            self.gfix[iid] = (f["fix"], f["data"], f)
+        n = sum(1 for f in F if f["level"] in ("ALTA", "MEDIA"))
+        self.status.set(f"Diagnóstico de video terminado: {n} problema(s) detectado(s)")
+
+    def gpu_sel(self, _ev=None):
+        sel = self.tr_gpu.selection()
+        if not sel or sel[0] not in self.gfix:
+            return
+        f = self.gfix[sel[0]][2]
+        self.log_gpu.delete("1.0", "end")
+        self.say(self.log_gpu, f["level"], f["title"])
+        if f["action"]:
+            self.say(self.log_gpu, "H", "Qué hacer: " + f["action"])
+
+    def gpu_fix_selected(self):
+        sel = self.tr_gpu.selection()
+        if not sel:
+            return messagebox.showinfo("Selecciona", "Elige una fila de la tabla.")
+        fix, data, f = self.gfix[sel[0]]
+        if fix in AUTO_FIXES:
+            self.run_fixes([(fix, data)])
+        elif fix:
+            open_fix(fix)
+        else:
+            messagebox.showinfo("Acción manual", f["action"] or "Esta fila es informativa.")
+
+    def gpu_fix_all(self):
+        todo, seen = [], set()
+        for fix, data, f in self.gfix.values():
+            if fix in AUTO_FIXES and f["level"] in ("ALTA", "MEDIA") and (fix, data) not in seen:
+                seen.add((fix, data)); todo.append((fix, data))
+        if not todo:
+            return messagebox.showinfo("Nada que corregir", "No hay correcciones automáticas pendientes. Ejecuta primero el diagnóstico.")
+        names = {"gpu_pref": "• Asignar la GPU NVIDIA a los .exe del juego", "plan": "• Plan de energía «Alto rendimiento»",
+                 "enable_nv": "• Habilitar la tarjeta NVIDIA"}
+        if messagebox.askyesno("Confirmar", "Se aplicará:\n" + "\n".join(names[f] for f, _ in todo) + "\n\n¿Continuar?"):
+            self.run_fixes(todo)
+
+    def run_fixes(self, todo):
+        exe = self.var_game.get().strip()
+
+        def done(msgs):
+            self.log_gpu.delete("1.0", "end")
+            for m in msgs:
+                self.say(self.log_gpu, "OK", m)
+            self.say(self.log_gpu, "H", "Ahora CIERRA el juego por completo y ábrelo de nuevo. Luego usa «Vigilar juego» para comprobar que usa la NVIDIA.")
+            self.gpu_diag()
+        self.bg(lambda: [apply_fix(fx, d, exe) for fx, d in todo], done, "Aplicando correcciones…")
+
+    def gpu_unset(self):
+        exe = self.var_game.get().strip()
+        if not exe or not os.path.isfile(exe):
+            return messagebox.showinfo("Elige el juego", "Selecciona primero el .exe.")
+        n = sum(1 for e in game_exes(os.path.dirname(exe)) + [os.path.normpath(exe)] if del_gpu_pref(e))
+        messagebox.showinfo("Listo", f"Se quitó la asignación de GPU de {n} programa(s). Windows vuelve a decidir solo.")
+
+    def gpu_watch(self):
+        exe = self.var_game.get().strip()
+        if not exe:
+            return messagebox.showinfo("Elige el juego", "Primero busca o elige el .exe del juego.")
+        if self.watch_stop and not self.watch_stop.is_set():
+            self.watch_stop.set(); self.status.set("Vigilancia cancelada"); return
+        stop = threading.Event(); self.watch_stop = stop
+        name = os.path.basename(exe)
+        self.log_gpu.delete("1.0", "end")
+        self.say(self.log_gpu, "H", f"Vigilando {name} (máx. 10 min). Abre el juego y llega al menú; el resultado aparecerá aquí. "
+                                    "Pulsa de nuevo «Vigilar juego» para cancelar.")
+        self.bg(lambda: watch_game(name, stop, self.prog), self.watch_done, "Vigilando…")
+
+    def watch_done(self, r):
+        self.watch_stop = None
+        if r is None:
+            self.status.set("Vigilancia terminada sin resultado"); return
+        for n in r["notes"]:
+            self.say(self.log_gpu, "INFO", n)
+        if r["verdict"] == "nvidia":
+            self.say(self.log_gpu, "OK", "El juego USA la NVIDIA ✓")
+            self.say(self.log_gpu, "H", "Si antes no podías elegir calidad alta: cierra el juego, abre su configuración (settings.exe) "
+                                        "de nuevo y revisa las opciones; ahora debería detectar la NVIDIA.")
+        elif r["verdict"] == "intel":
+            self.say(self.log_gpu, "ALTA", "El juego está usando la gráfica INTEGRADA, no la NVIDIA.")
+            self.say(self.log_gpu, "H", "Haz: «Corregir todo lo automático», cierra y abre el juego, y vuelve a vigilar.\n"
+                                        "Si sigue igual, ajusta el Panel de control de NVIDIA a mano:\n"
+                                        "  1) Clic derecho en el escritorio › Panel de control de NVIDIA\n"
+                                        "  2) Administrar configuración 3D › Configuración de programa › Agregar pes2013.exe (y settings.exe)\n"
+                                        "  3) «Procesador de gráficos preferido» = Procesador NVIDIA de alto rendimiento › Aplicar")
+        elif r["verdict"] == "closed":
+            self.say(self.log_gpu, "INFO", "El juego se cerró antes de medir. Inténtalo de nuevo y espera en el menú ~30 s.")
+        else:
+            self.say(self.log_gpu, "INFO", "No se pudo determinar con certeza qué GPU usa. Abre el Administrador de tareas › Rendimiento "
+                                           "y mira cuál GPU (0 o 1) tiene carga mientras juegas.")
+        self.status.set("Vigilancia terminada")
 
 
 if __name__ == "__main__":
